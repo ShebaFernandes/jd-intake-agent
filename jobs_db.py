@@ -50,3 +50,9 @@ def publish_job_in_db(parsed: dict, description: str, quality_score: int) -> str
     }
     result = collection.insert_one(doc)
     return str(result.inserted_id)
+
+
+def get_recent_jobs(limit: int) -> list[dict]:
+    collection = _get_collection()
+    return list(collection.find().sort("_id", -1).limit(limit))
+

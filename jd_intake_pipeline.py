@@ -57,6 +57,7 @@ class JDState(TypedDict):
     raw_jd: str
     parsed: dict
     missing_fields: list
+    invalid_reasons: dict
     missing_info_attempts: int
     quality_score: int
     quality_feedback: str
@@ -118,7 +119,7 @@ def parse_jd(state: JDState) -> dict:
 
 def route_after_parse(state: JDState) -> str:
     """Plain Python, not an LLM decision: are required fields present at all?"""
-    return "request_missing_info" if state["missing_fields"] else "check_duplicate"
+    return "request_missing_info" if state["missing_fields"] else "validate_fields"
 
 
 def request_missing_info(state: JDState) -> dict:
@@ -130,7 +131,9 @@ def request_missing_info(state: JDState) -> dict:
     interrupt call would otherwise execute twice.
     """
     field = state["missing_fields"][0]
-    reply = interrupt({"field": field, "question": f"What is the {field}?"})
+    reason = state.get("invalid_reasons", {}).get(field)
+    question = f"'{field}' looks invalid ({reason}). Please provide a valid {field}." if reason else f"What is the {field}?"
+    reply = interrupt({"field": field, "question": question})
 
     parsed = {**state["parsed"], field: str(reply).strip()}
     return {
@@ -147,8 +150,43 @@ def route_after_request_missing_info(state: JDState) -> str:
         if state.get("missing_info_attempts", 0) >= MAX_MISSING_INFO_ATTEMPTS:
             return "escalate"
         return "request_missing_info"
-    return "check_duplicate"
+    return "validate_fields"
 
+def validate_fields(state: JDState) -> dict:
+    """LLM sanity-check: does each filled-in value actually make sense for its field?"""
+    prompt = (
+        "For each field below, judge whether the VALUE is a plausible real-world "
+        "answer for that FIELD (e.g. 'Cat' is NOT a valid years of experience, "
+        "'Tennis' is NOT a valid location). Reply as strict JSON only, no markdown "
+        'fences: a dict mapping each field name to {"valid": true|false, "reason": '
+        '"<short reason if invalid, else empty string>"}.\n\n'
+        f"Fields:\n{json.dumps(state['parsed'])}"
+    )
+    response = llm.invoke(prompt)
+    text = _strip_code_fence(extract_text(response.content))
+    try:
+        verdicts = json.loads(text)
+    except json.JSONDecodeError:
+        verdicts = {}
+
+    parsed = dict(state["parsed"])
+    invalid_reasons = {}
+    for field, verdict in verdicts.items():
+        if not verdict.get("valid", True):
+            invalid_reasons[field] = verdict.get("reason", "")
+            parsed[field] = ""
+
+    return {
+        "parsed": parsed,
+        "missing_fields": [f for f in REQUIRED_FIELDS if not parsed[f]],
+        "invalid_reasons": invalid_reasons,
+        "log": _log(state, f"validate_fields: invalid={invalid_reasons}"),
+    }
+
+
+def route_after_validate(state: JDState) -> str:
+    """Plain Python: did the inspector blank out any fields as invalid?"""
+    return "request_missing_info" if state["missing_fields"] else "check_duplicate"
 
 def check_duplicate(state: JDState) -> dict:
     """Plain database lookup — no LLM. A duplicate is a fact, not a judgment call."""
@@ -255,6 +293,7 @@ def build_graph(checkpointer):
 
     graph.add_node("parse_jd", parse_jd)
     graph.add_node("request_missing_info", request_missing_info)
+    graph.add_node("validate_fields", validate_fields)
     graph.add_node("check_duplicate", check_duplicate)
     graph.add_node("score_quality", score_quality)
     graph.add_node("rewrite_jd", rewrite_jd)
@@ -266,12 +305,16 @@ def build_graph(checkpointer):
     graph.add_conditional_edges("parse_jd", route_after_parse, {
         "request_missing_info": "request_missing_info",
         "escalate": "escalate",
+        "validate_fields": "validate_fields",
+    })
+    graph.add_conditional_edges("validate_fields", route_after_validate, {
+        "request_missing_info": "request_missing_info",
         "check_duplicate": "check_duplicate",
     })
     graph.add_conditional_edges("request_missing_info", route_after_request_missing_info, {
         "request_missing_info": "request_missing_info",
         "escalate": "escalate",
-        "check_duplicate": "check_duplicate",
+        "validate_fields": "validate_fields",
     })
     graph.add_conditional_edges("check_duplicate", route_after_duplicate_check, {
         "reject": "reject",

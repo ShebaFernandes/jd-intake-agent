@@ -2,7 +2,7 @@
 
 A companion repo to [Ai_Agent_new](https://github.com/alumnx-ai-labs/Ai_Agent_new), teaching **LangGraph** instead of LangChain's `create_agent()`.
 
-**Important framing:** despite the repo name, this example is not "agents talking to agents." Every node here is a deterministic step — some plain Python (duplicate check, routing rules), some a single LLM call for one specific job (extraction, scoring, rewriting). None of them reason over their own tools in a loop the way Day 1's agent did. The lesson is **LangGraph as a workflow engine**: explicit typed state, conditional branching, bounded retry loops, and a human-in-the-loop pause — not multi-agent orchestration.
+**Important framing:** despite the repo name, this example is not "agents talking to agents." Every node here is a deterministic step — some plain Python (duplicate check, routing rules), some a single LLM call for one specific job (extraction, scoring, rewriting). None of them reason over their own tools in a loop the way Day 1's agent did. The lesson is **LangGraph as a workflow engine**: explicit typed state, conditional branching, bounded retry loops, and two different human-in-the-loop pauses — one to fill in missing fields, one to gate publishing — not multi-agent orchestration.
 
 ## The Use Case
 
@@ -93,6 +93,7 @@ class JDState(TypedDict):
     quality_feedback: str
     rewritten_jd: str
     revision_count: int
+    approval_decision: Optional[str]  # approve | reject | changes
     duplicate_of: Optional[str]
     status: str                 # published | rejected | needs_input
     job_id: Optional[str]
@@ -108,6 +109,7 @@ class JDState(TypedDict):
 | `check_duplicate` | Plain DB lookup (exact match on lowercased title+company) → sets `duplicate_of` |
 | `score_quality` | LLM scores clarity, specificity, bias-free language → `quality_score` + feedback |
 | `rewrite_jd` | Rewrites using the feedback → `rewritten_jd`, increments `revision_count` |
+| `await_approval` | `interrupt()` — pauses, asks a human to approve/reject/request changes on a JD that cleared the quality bar → `approval_decision` |
 | `publish_job` | Writes to MongoDB → `job_id`, status `published` |
 | `reject` | Terminal: duplicate found |
 | `escalate` | Terminal: missing-info or quality-revision attempts exhausted, status `needs_input` |
@@ -126,14 +128,19 @@ request_missing_info ──[fields still missing, attempts < 6]──→ request
 check_duplicate ──[duplicate]──→ reject
                 └─[unique]─────→ score_quality
 
-score_quality ──[score ≥ 75]────────────────────→ publish_job
+score_quality ──[score ≥ 75]────────────────────→ await_approval
               ├─[score < 75, revisions < 2]─────→ rewrite_jd → score_quality   # self-improvement loop
               └─[score < 75, revisions ≥ 2]─────→ escalate
+
+await_approval ──[approve]────────────────────────────→ publish_job
+               ├─[reject]─────────────────────────────→ reject
+               ├─[changes requested, revisions < 2]───→ rewrite_jd            # loops back into the same score_quality loop above
+               └─[changes requested, revisions ≥ 2]───→ escalate
 
 publish_job → END      reject → END      escalate → END
 ```
 
-Two things worth noticing: **the duplicate check and both retry caps are plain Python conditionals, not LLM decisions** — a duplicate is a fact, not a judgment call, and a circuit breaker you can't trust an LLM to enforce on itself isn't a circuit breaker. And **both loops (missing-info, quality-rewrite) land on the same `escalate` node** when they run out — this pipeline never auto-rejects a JD just because it couldn't get it polished or complete in time; it hands off to a human instead.
+Three things worth noticing: **the duplicate check and every retry cap are plain Python conditionals, not LLM decisions** — a duplicate is a fact, not a judgment call, and a circuit breaker you can't trust an LLM to enforce on itself isn't a circuit breaker. **Both loops that can run out (missing-info, quality-rewrite/approval)** land on the same `escalate` node — this pipeline never auto-rejects a JD just because it couldn't get it polished or complete in time; it hands off to a human instead. And **`await_approval` reuses `MAX_REVISIONS`**, the same cap `score_quality`'s loop uses — a reviewer requesting changes spends from the same rewrite budget as failed quality scores, rather than getting a separate counter.
 
 ## Design decisions worth knowing
 
@@ -142,6 +149,7 @@ Two things worth noticing: **the duplicate check and both retry caps are plain P
 - **`SqliteSaver`, not `MemorySaver`.** Only a persistent checkpointer survives a process restart, which is the whole point of the pause/resume demo.
 - **`escalate` is shared** by both the missing-info cap and the quality-revision cap, rather than two separate "give up" nodes — same outcome (hand off to a human), one node.
 - **Missing fields are asked one at a time, not all at once.** Each answer is taken verbatim and written directly into `parsed` — no re-parsing, no loop back through `parse_jd`. Simpler, fewer LLM calls, and it reads like a normal short Q&A instead of one dense "please provide: X, Y, Z" prompt.
+- **`await_approval` needed no changes to `app.py` or `templates/index.html`.** Both already handle any `interrupt()` generically — they just show whatever `question` string the node provides and resume with whatever the human types back. `await_approval`'s question happens to ask for `approve`/`reject`/feedback text instead of a field value, but the transport is identical to `request_missing_info`'s, so the same chat UI drives both without modification.
 
 ## Project Structure
 
